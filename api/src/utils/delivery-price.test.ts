@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { customerDeliveryPrice, pickDeliveryPricing, priceByRules, type RoutePort } from "./delivery-price";
+import { activeDeliveryPricings, customerDeliveryPrice, pickDeliveryPricing, priceByRules, type RoutePort } from "./delivery-price";
 
 // les's tariffs as they were on 30.11.2026: the day foot tariff (customer free up to 1 km) and the day car tariff.
 const foot = { name: "foot", drive_type: "foot", price_per_km: 0, rules: [{ from: 0, to: 1, price: 6000 }], min_distance_km: 0 };
@@ -78,5 +78,48 @@ describe("customerDeliveryPrice", () => {
     expect(await customerDeliveryPrice(-1, calc)).toBe(10000);
     expect(await customerDeliveryPrice(Number.NaN, calc)).toBe(10000);
     expect(asked).toBe(3);
+  });
+});
+
+describe("activeDeliveryPricings", () => {
+  const base = {
+    days: ["1", "2", "3", "4", "5", "6", "7"], start_time: "10:00:00", end_time: "22:00:00", active: true, min_price: 0,
+    terminal_id: null as string | null, source_type: null as string | null, default: false, price_per_km: 2000,
+  };
+  const monday = (h: number, m = 0) => new Date(2026, 10, 30, h, m);
+
+  it("keeps a tariff strictly inside its hours, and wraps one past midnight", () => {
+    const day = { ...base, name: "day" };
+    const night = { ...base, name: "night", start_time: "20:04:10", end_time: "04:01:00" };
+    const at = (h: number) => activeDeliveryPricings([day, night], { terminalId: "t", orderPrice: 100000, now: monday(h) }).map((d) => d.name);
+    expect(at(9)).toEqual([]);
+    expect(at(12)).toEqual(["day"]);
+    expect(at(21)).toEqual(["day", "night"]);
+    expect(at(2)).toEqual(["night"]);
+  });
+
+  it("gates min_price on the order's price, and keeps another branch's tariff out", () => {
+    const big = { ...base, name: "big", min_price: 200000 };
+    const other = { ...base, name: "other", terminal_id: "t2" };
+    const names = (price: number) => activeDeliveryPricings([big, other], { terminalId: "t", orderPrice: price, now: monday(12) }).map((d) => d.name);
+    expect(names(127000)).toEqual([]);
+    expect(names(250000)).toEqual(["big"]);
+  });
+
+  it("drops a tariff whose channel list does not name the order's, and none when the order names no channel", () => {
+    const web = { ...base, name: "web", source_type: "bot,web,mobile_web,app" };
+    const at = (sourceType?: string) => activeDeliveryPricings([web], { terminalId: "t", orderPrice: 1, sourceType, now: monday(12) }).length;
+    expect([at("web"), at("miniapp"), at(undefined)]).toEqual([1, 0, 1]);
+  });
+
+  it("puts the branch's own tariffs first, then by min_price down, price_per_km up, non-default first", () => {
+    const list = [
+      { ...base, name: "global", price_per_km: 0 },
+      { ...base, name: "own-default", terminal_id: "t", default: true },
+      { ...base, name: "own", terminal_id: "t" },
+      { ...base, name: "global-big", min_price: 100 },
+    ];
+    expect(activeDeliveryPricings(list, { terminalId: "t", orderPrice: 1000, now: monday(12) }).map((d) => d.name))
+      .toEqual(["own", "own-default", "global-big", "global"]);
   });
 });

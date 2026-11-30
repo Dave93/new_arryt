@@ -1,16 +1,14 @@
-import { delivery_pricing, manager_withdraw, order_items, order_locations, order_status, orders, users } from "../../../drizzle/schema";
+import { manager_withdraw, order_items, order_locations, order_status, orders, users } from "../../../drizzle/schema";
 import { extractNoorCallback, isNoorWebhookAuthorized, noorWebhookLogLine } from "@api/src/utils/noor-webhook";
 import { contextWitUser } from "../../context";
-import { getMinutes, getMinutesNow } from "../../lib/dates";
 import dayjs from "dayjs";
-import { InferSelectModel, and, desc, eq, gte, lte, sum, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, lte, sum, inArray } from "drizzle-orm";
 import { Elysia, t } from "elysia";
-import { max, set, sort } from "radash";
-import { DeliveryPricingRulesDto } from "../delivery_pricing/dto/rules.dto";
+import { set, sort } from "radash";
 import { Cancel3plResult, cancelNoorDelivery, cancelUzumDelivery, cancelYandexClaim } from "../orders/cancel-3pl";
 import { liveOrderFirst } from "../orders/live-order-first";
 import { orderAddressColumns } from "@api/src/utils/order-address";
-import { pickDeliveryPricing, priceByRules } from "@api/src/utils/delivery-price";
+import { activeDeliveryPricings, pickDeliveryPricing, priceByRules } from "@api/src/utils/delivery-price";
 import { routeOrEstimate } from "@api/src/utils/route-or-estimate";
 
 export const externalControler = new Elysia({
@@ -90,6 +88,7 @@ export const externalControler = new Elysia({
                         delivery_pricing_id: orders.delivery_pricing_id,
                         terminal_id: orders.terminal_id,
                         delivery_price: orders.delivery_price,
+                        order_price: orders.order_price,
                         pre_distance: orders.pre_distance,
                         pre_duration: orders.pre_duration,
                         to_lat: orders.to_lat,
@@ -102,6 +101,11 @@ export const externalControler = new Elysia({
                     )).orderBy(...liveOrderFirst).limit(1).execute();
 
                     if (order.length > 0) {
+                        // The order is already at this point (a retried job, a repeat of the same move): nothing to do. On the way a move adds
+                        // the new leg to the courier's pay, so a repeat would pay the base fare again (review of batch 2, 30.11.2026).
+                        if (Math.abs(+order[0].to_lat - +lat) < 1e-7 && Math.abs(+order[0].to_lon - +lon) < 1e-7) {
+                            return { success: true };
+                        }
                         const terminalsList = await cacheControl.getTerminals();
                         const terminal = terminalsList.find((terminal) => terminal.id === order[0].terminal_id);
 
@@ -119,139 +123,28 @@ export const externalControler = new Elysia({
                             onWay = true;
                         }
 
-                        const currentDay = new Date().getDay() == 0 ? 7 : new Date().getDay();
-                        const currentTime = new Date().getHours();
-                        const activeDeliveryPricing = deliveryPricing.filter((d) => {
-                            let res = false;
-                            const currentTime = new Date();
-                            const now = getMinutesNow();
-                            let start = getMinutes(d.start_time);
-                            let end = getMinutes(d.end_time);
-
-                            if (end < start && now < start) {
-                                start -= getMinutes('24:00');
-                            } else if (start > end) end += getMinutes('24:00');
-                            const fullYear = currentTime.getFullYear();
-                            if (
-                                d.days?.includes(currentDay.toString()) &&
-                                now > start &&
-                                now < end &&
-                                !!d.active &&
-                                typeof d.min_price != 'undefined' &&
-                                d.min_price! <= order[0].delivery_price
-                            ) {
-                                if (d.terminal_id === null) {
-                                    res = true;
-                                } else if (d.terminal_id === terminal!.id) {
-                                    res = true;
-                                }
-                            }
-                            return res;
+                        // The four routes' one filter, order and pick (`utils/delivery-price.ts`): the courier's tariff and pay by
+                        // the create's rule, the tariff gated on the order's price (it was gated on the courier's pay). On the way,
+                        // the route starts at the old point, as before.
+                        const activeDeliveryPricingSorted = activeDeliveryPricings(deliveryPricing, {
+                            terminalId: terminal!.id, orderPrice: +order[0].order_price,
                         });
-
-                        let activeDeliveryPricingSorted = sort(activeDeliveryPricing, (i) => +i.default);
-                        activeDeliveryPricingSorted = sort(activeDeliveryPricingSorted, (i) => +i.price_per_km);
-                        activeDeliveryPricingSorted = sort(activeDeliveryPricingSorted, (i) => i.min_price ? +i.min_price! : 0, true);
-
-                        let minDistance = 0;
-                        let minDuration = 0;
-                        let minDeliveryPricing: InferSelectModel<typeof delivery_pricing> | null = null;
-
                         if (activeDeliveryPricingSorted.length == 0) {
                             set.status = 409;
                             return { error: `No active delivery pricing` };
                         }
-
-                        const actualLat = +lat;
-                        const actualLon = +lon;
-
-                        for (const d of activeDeliveryPricingSorted) {
-                            if (d.drive_type == 'foot') {
-                                const responseJson = await fetch(
-                                    `http://127.0.0.1:5001/route/v1/driving/${onWay ? order[0].to_lon : terminal!.longitude},${onWay ? order[0].to_lat : terminal!.latitude};${actualLon},${actualLat}?steps=true&overview=false`
-                                );
-
-                                const data = await responseJson.json();
-                                if (d.price_per_km == 0 && d.rules) {
-                                    const rules = d.rules as DeliveryPricingRulesDto[];
-                                    const maxDistance: any = max(rules, (i: any) => +i.to);
-                                    const tempDistance = data.routes[0].distance + 100; // add 100 meters
-                                    if (tempDistance / 1000 > maxDistance.to) {
-                                        continue;
-                                    } else {
-                                        if (!minDeliveryPricing) {
-                                            minDistance = tempDistance;
-                                            minDuration = data.routes[0].duration;
-                                            minDeliveryPricing = d;
-                                        }
-                                        if (tempDistance < minDistance) {
-                                            minDistance = tempDistance;
-                                            minDuration = data.routes[0].duration;
-                                            minDeliveryPricing = d;
-                                        }
-                                    }
-                                }
-                            } else {
-                                const responseJson = await fetch(
-                                    `http://127.0.0.1:5000/route/v1/driving/${onWay ? order[0].to_lon : terminal!.longitude},${onWay ? order[0].to_lat : terminal!.latitude};${actualLon},${actualLat}?steps=true&overview=false`
-                                );
-
-                                const data = await responseJson.json();
-                                const tempDistance = data.routes[0].distance + 100; // add 100 meters
-                                if (!minDeliveryPricing) {
-                                    minDistance = tempDistance;
-                                    minDuration = data.routes[0].duration;
-                                    minDeliveryPricing = d;
-                                }
-                                if (tempDistance < minDistance && tempDistance > d.min_distance_km) {
-                                    minDistance = tempDistance;
-                                    minDuration = data.routes[0].duration;
-                                    minDeliveryPricing = d;
-                                }
-                            }
+                        const from = onWay ? { latitude: +order[0].to_lat, longitude: +order[0].to_lon } : terminal!;
+                        const picked = await pickDeliveryPricing(
+                            activeDeliveryPricingSorted, (port) => routeOrEstimate(port, from, { latitude: +lat, longitude: +lon }), "create",
+                        );
+                        if (!picked) {
+                            set.status = 409;
+                            return { error: `No delivery pricing fits this order (distance or drive type)` };
                         }
-
-
-                        let price = 0;
-                        minDistance = minDistance / 1000;
-                        let distance = minDistance;
-                        const minDeliveryPricingRules = minDeliveryPricing!.rules as DeliveryPricingRulesDto[] | undefined;
-                        if (minDeliveryPricingRules) {
-                            minDeliveryPricingRules.forEach((r: any) => {
-                                const { from, to, price: rulePrice } = r;
-                                if (distance >= 0) {
-                                    distance -= +to - +from;
-                                    price += +rulePrice;
-                                }
-                            });
-                        }
-
-                        if (distance > 0) {
-                            let additional = 0;
-                            const decimals = +(distance % 1).toFixed(3) * 1000;
-
-                            if (decimals > 0 && decimals < 250) {
-                                additional = 500;
-                            } else if (decimals >= 250 && decimals < 500) {
-                                additional = 1000;
-                            } else if (decimals >= 500 && decimals < 1000) {
-                                additional = 1500;
-                            }
-                            const pricePerKm =
-                                Math.floor(distance) * minDeliveryPricing!.price_per_km;
-                            price += pricePerKm + additional;
-                        }
-                        // console.log('location change update data', {
-                        //     delivery_price: onWay ? order[0].delivery_price + price : price,
-                        //     pre_distance: onWay ? order[0].pre_distance + minDistance : minDistance,
-                        //     pre_duration: onWay ? Math.round(order[0].pre_duration + minDuration) : Math.round(minDuration),
-                        //     to_lat: +lat,
-                        //     to_lon: +lon,
-                        //     delivery_pricing_id: minDeliveryPricing!.id,
-                        //     wrong_lat: onWay ? order[0].to_lat : undefined,
-                        //     wrong_lon: onWay ? order[0].to_lon : undefined,
-                        // });
-                        // console.log('location change update order', order[0]);
+                        const minDeliveryPricing = picked.pricing;
+                        const minDistance = picked.distance / 1000;
+                        const minDuration = picked.duration;
+                        const price = priceByRules(minDeliveryPricing.rules, minDeliveryPricing.price_per_km, minDistance);
                         await drizzle.update(orders).set({
                             delivery_price: onWay ? order[0].delivery_price + price : price,
                             pre_distance: onWay ? order[0].pre_distance + minDistance : minDistance,
@@ -385,6 +278,7 @@ export const externalControler = new Elysia({
                         delivery_pricing_id: orders.delivery_pricing_id,
                         terminal_id: orders.terminal_id,
                         delivery_price: orders.delivery_price,
+                        order_price: orders.order_price,
                         pre_distance: orders.pre_distance,
                         pre_duration: orders.pre_duration,
                         to_lat: orders.to_lat,
@@ -431,143 +325,27 @@ export const externalControler = new Elysia({
                         const sortedOrderStatuses = sort(organizationStatuses, (i) => +i.sort);
                         const firstOrderStatus = sortedOrderStatuses[1];
 
-                        const currentDay = new Date().getDay() == 0 ? 7 : new Date().getDay();
-                        const currentTime = new Date().getHours();
-                        const activeDeliveryPricing = deliveryPricing.filter((d) => {
-                            let res = false;
-                            const currentTime = new Date();
-                            const now = getMinutesNow();
-                            let start = getMinutes(d.start_time);
-                            let end = getMinutes(d.end_time);
-
-                            if (end < start && now < start) {
-                                start -= getMinutes('24:00');
-                            } else if (start > end) end += getMinutes('24:00');
-                            const fullYear = currentTime.getFullYear();
-                            if (
-                                d.days?.includes(currentDay.toString()) &&
-                                now > start &&
-                                now < end &&
-                                !!d.active &&
-                                typeof d.min_price != 'undefined' &&
-                                d.min_price! <= order[0].delivery_price
-                            ) {
-                                if (d.terminal_id === null) {
-                                    res = true;
-                                } else if (d.terminal_id === terminal!.id) {
-                                    res = true;
-                                }
-                            }
-                            return res;
+                        // The four routes' one filter, order and pick (`utils/delivery-price.ts`): the courier's tariff and pay at the
+                        // new branch by the create's rule, the tariff gated on the order's price (it was gated on the courier's pay).
+                        const activeDeliveryPricingSorted = activeDeliveryPricings(deliveryPricing, {
+                            terminalId: terminal!.id, orderPrice: +order[0].order_price,
                         });
-
-                        let activeDeliveryPricingSorted = sort(activeDeliveryPricing, (i) => +i.default);
-                        activeDeliveryPricingSorted = sort(activeDeliveryPricingSorted, (i) => +i.price_per_km);
-
-                        activeDeliveryPricingSorted = sort(activeDeliveryPricingSorted, (i) => +i.min_price!, true);
-
-
-                        const terminalDeliveryPricing = activeDeliveryPricing.filter((d) => d.terminal_id === terminal.id);
-                        let terminalDeliveryPricingSorted = sort(terminalDeliveryPricing, (i) => +i.default);
-                        terminalDeliveryPricingSorted = sort(terminalDeliveryPricingSorted, (i) => +i.price_per_km);
-                        terminalDeliveryPricingSorted = sort(terminalDeliveryPricingSorted, (i) => +i.min_price!, true);
-                        // console.log('terminalDeliveryPricingSorted', terminalDeliveryPricingSorted);
-                        const otherDeliveryPricing = activeDeliveryPricing.filter((d) => d.terminal_id !== terminal.id);
-                        let otherDeliveryPricingSorted = sort(otherDeliveryPricing, (i) => +i.default);
-                        otherDeliveryPricingSorted = sort(otherDeliveryPricingSorted, (i) => +i.price_per_km);
-                        otherDeliveryPricingSorted = sort(otherDeliveryPricingSorted, (i) => +i.min_price!, true);
-                        // console.log('otherDeliveryPricingSorted', otherDeliveryPricingSorted);
-                        activeDeliveryPricingSorted = [...terminalDeliveryPricingSorted, ...otherDeliveryPricingSorted];
-
-                        let minDistance = 0;
-                        let minDuration = 0;
-                        let minDeliveryPricing: InferSelectModel<typeof delivery_pricing> | null = null;
-
                         if (activeDeliveryPricingSorted.length == 0) {
                             set.status = 409;
                             return { error: `No active delivery pricing` };
                         }
-
-                        const actualLat = +order[0].to_lat;
-                        const actualLon = +order[0].to_lon;
-
-                        for (const d of activeDeliveryPricingSorted) {
-                            if (d.drive_type == 'foot') {
-                                const responseJson = await fetch(
-                                    `http://127.0.0.1:5001/route/v1/driving/${terminal!.longitude},${terminal!.latitude};${actualLon},${actualLat}?steps=true&overview=false`
-                                );
-
-                                const data = await responseJson.json();
-                                if (d.price_per_km == 0 && d.rules) {
-                                    const rules = d.rules as DeliveryPricingRulesDto[];
-                                    const maxDistance: any = max(rules, (i: any) => +i.to);
-                                    const tempDistance = data.routes[0].distance + 100; // add 100 meters
-                                    if (tempDistance / 1000 > maxDistance.to) {
-                                        continue;
-                                    } else {
-                                        if (!minDeliveryPricing) {
-                                            minDistance = tempDistance;
-                                            minDuration = data.routes[0].duration;
-                                            minDeliveryPricing = d;
-                                        }
-                                        if (tempDistance < minDistance) {
-                                            minDistance = tempDistance;
-                                            minDuration = data.routes[0].duration;
-                                            minDeliveryPricing = d;
-                                        }
-                                    }
-                                }
-                            } else {
-                                const responseJson = await fetch(
-                                    `http://127.0.0.1:5000/route/v1/driving/${terminal!.longitude},${terminal!.latitude};${actualLon},${actualLat}?steps=true&overview=false`
-                                );
-
-                                const data = await responseJson.json();
-                                const tempDistance = data.routes[0].distance + 100; // add 100 meters
-                                if (!minDeliveryPricing) {
-                                    minDistance = tempDistance;
-                                    minDuration = data.routes[0].duration;
-                                    minDeliveryPricing = d;
-                                }
-                                if (tempDistance < minDistance && tempDistance > d.min_distance_km) {
-                                    minDistance = tempDistance;
-                                    minDuration = data.routes[0].duration;
-                                    minDeliveryPricing = d;
-                                }
-                            }
+                        const to = { latitude: +order[0].to_lat, longitude: +order[0].to_lon };
+                        const picked = await pickDeliveryPricing(
+                            activeDeliveryPricingSorted, (port) => routeOrEstimate(port, terminal!, to), "create",
+                        );
+                        if (!picked) {
+                            set.status = 409;
+                            return { error: `No delivery pricing fits this order (distance or drive type)` };
                         }
-
-
-                        let price = 0;
-                        minDistance = minDistance / 1000;
-                        let distance = minDistance;
-                        const minDeliveryPricingRules = minDeliveryPricing!.rules as DeliveryPricingRulesDto[] | undefined;
-                        if (minDeliveryPricingRules) {
-                            minDeliveryPricingRules.forEach((r: any) => {
-                                const { from, to, price: rulePrice } = r;
-                                if (distance >= 0) {
-                                    distance -= +to - +from;
-                                    price += +rulePrice;
-                                }
-                            });
-                        }
-
-                        if (distance > 0) {
-                            let additional = 0;
-                            const decimals = +(distance % 1).toFixed(3) * 1000;
-
-                            if (decimals > 0 && decimals < 250) {
-                                additional = 500;
-                            } else if (decimals >= 250 && decimals < 500) {
-                                additional = 1000;
-                            } else if (decimals >= 500 && decimals < 1000) {
-                                additional = 1500;
-                            }
-                            const pricePerKm =
-                                Math.floor(distance) * minDeliveryPricing!.price_per_km;
-                            price += pricePerKm + additional;
-                        }
-
+                        const minDeliveryPricing = picked.pricing;
+                        const minDistance = picked.distance / 1000;
+                        const minDuration = picked.duration;
+                        const price = priceByRules(minDeliveryPricing.rules, minDeliveryPricing.price_per_km, minDistance);
                         await drizzle.update(orders).set({
                             delivery_price: price,
                             pre_distance: minDistance,
@@ -599,7 +377,7 @@ export const externalControler = new Elysia({
             terminal_id: t.String(),
         })
     })
-    .post('/api/external/update-order-items', async ({ body: { order_id, price, order_items: newItems }, set, request: {
+    .post('/api/external/update-order-items', async ({ body: { order_id, price, order_items: newItems, customer_delivery_price, payment_method }, set, request: {
         headers
     }, redis, cacheControl, drizzle }) => {
         const token = headers.get('authorization')?.split(' ')[1] ?? null;
@@ -636,8 +414,14 @@ export const externalControler = new Elysia({
                 return { error: `Order not found` };
             }
 
+            // The order's system sends what the courier collects when it changes after the create (30.11.2026): the delivery
+            // price the customer was told and the payment method. Absent, both stay as they are.
             await drizzle.update(orders)
-                .set({ order_price: +price })
+                .set({
+                    order_price: +price,
+                    ...(typeof customer_delivery_price === 'number' ? { customer_delivery_price } : {}),
+                    ...(typeof payment_method === 'string' && payment_method !== '' ? { payment_type: payment_method } : {}),
+                })
                 .where(eq(orders.id, order[0].id))
                 .execute();
 
@@ -666,6 +450,8 @@ export const externalControler = new Elysia({
         body: t.Object({
             order_id: t.Union([t.String(), t.Number()]),
             price: t.Number(),
+            customer_delivery_price: t.Optional(t.Number({ minimum: 0 })),
+            payment_method: t.Optional(t.String()),
             order_items: t.Array(t.Object({
                 name: t.String(),
                 price: t.Number(),
@@ -696,74 +482,10 @@ export const externalControler = new Elysia({
         const organizations = await cacheControl.getOrganization(apiToken.organization_id);
 
         const deliveryPricing = await cacheControl.getOrganizationDeliveryPricing(organizations.id);
-
-        const currentDay = new Date().getDay() == 0 ? 7 : new Date().getDay();
-        const currentTime = new Date().getHours();
-        let activeDeliveryPricing = [];
-        // console.log('deliveryPricing', deliveryPricing);
-        activeDeliveryPricing = deliveryPricing.filter((d) => {
-            let res = false;
-            const currentTime = new Date();
-            const now = getMinutesNow();
-            let start = getMinutes(d.start_time);
-            let end = getMinutes(d.end_time);
-
-            if (end < start && now < start) {
-                start -= getMinutes('24:00');
-            } else if (start > end) end += getMinutes('24:00');
-
-            const fullYear = currentTime.getFullYear();
-            if (
-                d.days?.includes(currentDay.toString()) &&
-                now > start &&
-                now < end &&
-                d.active &&
-                d.min_price! <= priceToCalculate
-            ) {
-                if (d.terminal_id === null) {
-                    res = true;
-                    if (d.source_type && d.source_type.length > 0 && source_type && source_type.length > 0) {
-                        const sourceTypes = d.source_type.split(',').map((s) => s.trim());
-                        if (sourceTypes.includes(source_type)) {
-                            res = true;
-                        } else {
-                            res = false;
-                        }
-                    }
-                } else if (d.terminal_id === terminal.id) {
-                    res = true;
-                    if (d.source_type && d.source_type.length > 0 && source_type && source_type.length > 0) {
-                        const sourceTypes = d.source_type.split(',').map((s) => s.trim());
-                        if (sourceTypes.includes(source_type)) {
-                            res = true;
-                        } else {
-                            res = false;
-                        }
-                    }
-                }
-
-
-            }
-            return res;
+        // The four routes' one filter and order (`utils/delivery-price.ts`).
+        const activeDeliveryPricingSorted = activeDeliveryPricings(deliveryPricing, {
+            terminalId: terminal.id, orderPrice: priceToCalculate, sourceType: source_type,
         });
-
-        let activeDeliveryPricingSorted = sort(activeDeliveryPricing, (i) => +i.default);
-        activeDeliveryPricingSorted = sort(activeDeliveryPricingSorted, (i) => +i.price_per_km);
-
-        activeDeliveryPricingSorted = sort(activeDeliveryPricingSorted, (i) => +i.min_price!, true);
-
-
-        const terminalDeliveryPricing = activeDeliveryPricing.filter((d) => d.terminal_id === terminal.id);
-        let terminalDeliveryPricingSorted = sort(terminalDeliveryPricing, (i) => +i.default);
-        terminalDeliveryPricingSorted = sort(terminalDeliveryPricingSorted, (i) => +i.price_per_km);
-        terminalDeliveryPricingSorted = sort(terminalDeliveryPricingSorted, (i) => +i.min_price!, true);
-        // console.log('terminalDeliveryPricingSorted', terminalDeliveryPricingSorted);
-        const otherDeliveryPricing = activeDeliveryPricing.filter((d) => d.terminal_id !== terminal.id);
-        let otherDeliveryPricingSorted = sort(otherDeliveryPricing, (i) => +i.default);
-        otherDeliveryPricingSorted = sort(otherDeliveryPricingSorted, (i) => +i.price_per_km);
-        otherDeliveryPricingSorted = sort(otherDeliveryPricingSorted, (i) => +i.min_price!, true);
-        // console.log('otherDeliveryPricingSorted', otherDeliveryPricingSorted);
-        activeDeliveryPricingSorted = [...terminalDeliveryPricingSorted, ...otherDeliveryPricingSorted];
         // console.log('activeDeliveryPricingSorted', activeDeliveryPricingSorted);
 
         if (activeDeliveryPricingSorted.length == 0) {
