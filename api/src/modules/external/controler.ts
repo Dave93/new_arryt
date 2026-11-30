@@ -101,6 +101,11 @@ export const externalControler = new Elysia({
                     )).orderBy(...liveOrderFirst).limit(1).execute();
 
                     if (order.length > 0) {
+                        // The order is already at this point (a retried job, a repeat of the same move): nothing to do. On the way a move adds
+                        // the new leg to the courier's pay, so a repeat would pay the base fare again (review of batch 2, 30.11.2026).
+                        if (Math.abs(+order[0].to_lat - +lat) < 1e-7 && Math.abs(+order[0].to_lon - +lon) < 1e-7) {
+                            return { success: true };
+                        }
                         const terminalsList = await cacheControl.getTerminals();
                         const terminal = terminalsList.find((terminal) => terminal.id === order[0].terminal_id);
 
