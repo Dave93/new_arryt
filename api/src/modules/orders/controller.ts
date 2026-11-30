@@ -20,7 +20,7 @@ import { cancelUzumClaim } from "../../utils/uzum";
 import { cancelNoorDelivery, cancelUzumDelivery, cancelYandexClaim } from "./cancel-3pl";
 import { findLiveOrderByNumber } from "./live-order-first";
 import { NO_ADDRESS_TEXT } from "../../utils/order-address";
-import { customerDeliveryPrice, pickDeliveryPricing, priceByRules, routeOncePerProfile } from "../../utils/delivery-price";
+import { activeDeliveryPricings, customerDeliveryPrice, pickDeliveryPricing, priceByRules, routeOncePerProfile } from "../../utils/delivery-price";
 import { routeOrEstimate } from "../../utils/route-or-estimate";
 import dayjs from "dayjs";
 import {
@@ -47,7 +47,6 @@ import isToday from "dayjs/plugin/isToday";
 import isBetween from "dayjs/plugin/isBetween";
 
 import timezone from "dayjs/plugin/timezone";
-import { getMinutes, getMinutesNow } from "../../lib/dates";
 import { max, sort } from "radash";
 import { prepareOrdersNextButton } from "../../lib/orders";
 import { getDistance } from "geolib";
@@ -56,7 +55,6 @@ import {
   OrderLocationsWithRelations,
   OrdersWithRelations,
 } from "./dtos/list.dto";
-import { DeliveryPricingRulesDto } from "../delivery_pricing/dto/rules.dto";
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
@@ -1263,121 +1261,10 @@ export const OrdersController = new Elysia({
               await cacheControl.getOrganizationDeliveryPricing(
                 currentOrganization.id,
               );
-
-            // find active delivery pricing for current time and day
-            const currentDay =
-              new Date().getDay() == 0 ? 7 : new Date().getDay();
-            const currentTime = new Date().getHours();
-            const activeDeliveryPricing = deliveryPricing.filter((d) => {
-              let res = false;
-              const currentTime = new Date();
-              const now = getMinutesNow();
-              let start = getMinutes(d.start_time);
-              let end = getMinutes(d.end_time);
-
-              if (end < start && now < start) {
-                start -= getMinutes("24:00");
-              } else if (start > end) end += getMinutes("24:00");
-              const fullYear = currentTime.getFullYear();
-              if (
-                d.days?.includes(currentDay.toString()) &&
-                now > start &&
-                now < end &&
-                !!d.active &&
-                typeof d.min_price != "undefined" &&
-                d.min_price! <= order_price
-              ) {
-                if (d.terminal_id === null) {
-                  res = true;
-                  if (
-                    d.source_type &&
-                    d.source_type.length > 0 &&
-                    source_type &&
-                    source_type.length > 0
-                  ) {
-                    const sourceTypes = d.source_type
-                      .split(",")
-                      .map((s) => s.trim());
-                    if (sourceTypes.includes(source_type)) {
-                      res = true;
-                    } else {
-                      res = false;
-                    }
-                  }
-                } else if (d.terminal_id === currentTerminal.id) {
-                  res = true;
-                  if (
-                    d.source_type &&
-                    d.source_type.length > 0 &&
-                    source_type &&
-                    source_type.length > 0
-                  ) {
-                    const sourceTypes = d.source_type
-                      .split(",")
-                      .map((s) => s.trim());
-                    if (sourceTypes.includes(source_type)) {
-                      res = true;
-                    } else {
-                      res = false;
-                    }
-                  }
-                }
-              }
-              return res;
+            // The four routes' one filter and order (`utils/delivery-price.ts`).
+            const activeDeliveryPricingSorted = activeDeliveryPricings(deliveryPricing, {
+              terminalId: currentTerminal.id, orderPrice: order_price, sourceType: source_type,
             });
-
-            let activeDeliveryPricingSorted = sort(
-              activeDeliveryPricing,
-              (i) => +i.default,
-            );
-            activeDeliveryPricingSorted = sort(
-              activeDeliveryPricingSorted,
-              (i) => +i.price_per_km,
-            );
-            activeDeliveryPricingSorted = sort(
-              activeDeliveryPricingSorted,
-              (i) => (i.min_price ? +i.min_price! : 0),
-              true,
-            );
-
-            const terminalDeliveryPricing = activeDeliveryPricing.filter(
-              (d) => d.terminal_id === currentTerminal.id,
-            );
-            let terminalDeliveryPricingSorted = sort(
-              terminalDeliveryPricing,
-              (i) => +i.default,
-            );
-            terminalDeliveryPricingSorted = sort(
-              terminalDeliveryPricingSorted,
-              (i) => +i.price_per_km,
-            );
-            terminalDeliveryPricingSorted = sort(
-              terminalDeliveryPricingSorted,
-              (i) => +i.min_price!,
-              true,
-            );
-            // console.log('terminalDeliveryPricingSorted', terminalDeliveryPricingSorted);
-            const otherDeliveryPricing = activeDeliveryPricing.filter(
-              (d) => d.terminal_id !== currentTerminal.id,
-            );
-            let otherDeliveryPricingSorted = sort(
-              otherDeliveryPricing,
-              (i) => +i.default,
-            );
-            otherDeliveryPricingSorted = sort(
-              otherDeliveryPricingSorted,
-              (i) => +i.price_per_km,
-            );
-            otherDeliveryPricingSorted = sort(
-              otherDeliveryPricingSorted,
-              (i) => +i.min_price!,
-              true,
-            );
-            // console.log('otherDeliveryPricingSorted', otherDeliveryPricingSorted);
-            activeDeliveryPricingSorted = [
-              ...terminalDeliveryPricingSorted,
-              ...otherDeliveryPricingSorted,
-            ];
             // console.log('activeDeliveryPricingSorted', activeDeliveryPricingSorted);
 
             if (activeDeliveryPricingSorted.length == 0) {

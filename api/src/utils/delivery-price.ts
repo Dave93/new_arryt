@@ -1,4 +1,5 @@
-import { max } from "radash";
+import { max, sort } from "radash";
+import { getMinutes } from "../lib/dates";
 
 /** One distance band of a tariff: `from` and `to` in km, `price` in sums (jsonb keeps them as numbers or strings). */
 export interface PriceRule {
@@ -23,6 +24,54 @@ export interface RouteLeg {
 
 /** OSRM's car profile and its foot profile (`routeOrEstimate`). */
 export type RoutePort = 5000 | 5001;
+
+/** The tariff columns the filter and the order read. */
+export interface PricingForFilter {
+  days: string[] | null;
+  start_time: string;
+  end_time: string;
+  active: boolean | null;
+  min_price: number | null;
+  terminal_id: string | null;
+  source_type: string | null;
+  default: boolean | null;
+  price_per_km: number;
+}
+
+/**
+ * The tariffs that apply to an order now, the branch's own first: ONE filter and order for the quote, the create, the
+ * change of point and the change of branch. They were four copies, and the last two gated a tariff's `min_price` on the
+ * courier's pay instead of the order's price and did not put the branch's own tariffs first.
+ *
+ * A tariff applies on its day, strictly inside its hours (a range past midnight wraps), when active, when the order's
+ * price reaches its `min_price`, when it is the branch's own or no branch's, and, when both name a channel, when its
+ * `source_type` list names the order's. Order: by `min_price` descending, then `price_per_km`, then non-default first,
+ * the branch's own tariffs before the rest.
+ */
+export function activeDeliveryPricings<T extends PricingForFilter>(
+  all: readonly T[],
+  o: { terminalId: string; orderPrice: number; sourceType?: string | null; now?: Date },
+): T[] {
+  const at = o.now ?? new Date();
+  const day = (at.getDay() == 0 ? 7 : at.getDay()).toString();
+  const now = at.getHours() * 60 + at.getMinutes();
+  const active = all.filter((d) => {
+    let start = getMinutes(d.start_time);
+    let end = getMinutes(d.end_time);
+    if (end < start && now < start) start -= getMinutes("24:00");
+    else if (start > end) end += getMinutes("24:00");
+    if (!(d.days?.includes(day) && now > start && now < end && !!d.active)) return false;
+    if (typeof d.min_price == "undefined" || !(d.min_price! <= o.orderPrice)) return false;
+    if (d.terminal_id !== null && d.terminal_id !== o.terminalId) return false;
+    if (d.source_type && d.source_type.length > 0 && o.sourceType && o.sourceType.length > 0) {
+      return d.source_type.split(",").map((s) => s.trim()).includes(o.sourceType);
+    }
+    return true;
+  });
+  const ordered = (list: T[]) =>
+    sort(sort(sort(list, (i) => +(i.default ?? false)), (i) => +i.price_per_km), (i) => +i.min_price!, true);
+  return [...ordered(active.filter((d) => d.terminal_id === o.terminalId)), ...ordered(active.filter((d) => d.terminal_id !== o.terminalId))];
+}
 
 /** `route` asked at most once per profile, for the two picks of one create and the tariffs of one pick. */
 export function routeOncePerProfile(route: (port: RoutePort) => Promise<RouteLeg>): (port: RoutePort) => Promise<RouteLeg> {
