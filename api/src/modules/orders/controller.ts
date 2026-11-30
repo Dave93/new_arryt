@@ -20,6 +20,8 @@ import { cancelUzumClaim } from "../../utils/uzum";
 import { cancelNoorDelivery, cancelUzumDelivery, cancelYandexClaim } from "./cancel-3pl";
 import { findLiveOrderByNumber } from "./live-order-first";
 import { NO_ADDRESS_TEXT } from "../../utils/order-address";
+import { customerDeliveryPrice, pickDeliveryPricing, priceByRules } from "../../utils/delivery-price";
+import { routeOrEstimate } from "../../utils/route-or-estimate";
 import dayjs from "dayjs";
 import {
   InferSelectModel,
@@ -88,42 +90,7 @@ type ReportCouriersByTerminal = {
   terminal_name: string;
 };
 
-import { distanceMeters } from "../../services/daily_garant/calculate";
 
-/**
- * Маршрут от филиала до клиента через OSRM (5000 — авто, 5001 — пешком).
- * Если сервис маршрутов недоступен или не ответил за 3 с, оцениваем по
- * прямой ×1,3 и средней скорости — иначе заказ не создавался вовсе
- * (так было 12 и 16 октября 2026, когда OSRM падал).
- */
-async function routeOrEstimate(
-  port: 5000 | 5001,
-  from: { latitude: number; longitude: number },
-  to: { latitude: number; longitude: number },
-): Promise<{ distance: number; duration: number; estimated: boolean }> {
-  try {
-    const res = await fetch(
-      `http://127.0.0.1:${port}/route/v1/driving/${from.longitude},${from.latitude};${to.longitude},${to.latitude}?steps=true&overview=false`,
-      { signal: AbortSignal.timeout(3000) },
-    );
-    const data = await res.json();
-    const route = data?.routes?.[0];
-    if (route && Number.isFinite(route.distance)) {
-      return { distance: route.distance, duration: route.duration, estimated: false };
-    }
-    throw new Error(`OSRM: нет маршрута (${data?.code ?? res.status})`);
-  } catch (e) {
-    const distance = distanceMeters(from, to) * ROAD_FACTOR;
-    const speed = port === 5001 ? FOOT_SPEED_MS : CAR_SPEED_MS;
-    console.warn(`OSRM ${port} недоступен, расстояние оценено по прямой: ${Math.round(distance)} м`, e);
-    return { distance, duration: distance / speed, estimated: true };
-  }
-}
-/** Дорога длиннее прямой примерно на треть. */
-const ROAD_FACTOR = 1.3;
-/** Средняя скорость по городу, м/с: авто ~25 км/ч, пешком ~5 км/ч. */
-const CAR_SPEED_MS = 25 / 3.6;
-const FOOT_SPEED_MS = 5 / 3.6;
 
 export const OrdersController = new Elysia({
   name: "@app/orders",
@@ -1235,6 +1202,7 @@ export const OrdersController = new Elysia({
         flat,
         orderItems,
         source_type,
+        customer_delivery_price,
       },
       cacheControl,
       redis,
@@ -1412,12 +1380,6 @@ export const OrdersController = new Elysia({
             ];
             // console.log('activeDeliveryPricingSorted', activeDeliveryPricingSorted);
 
-            let minDistance = 0;
-            let minDuration = 0;
-            let minDeliveryPricing: InferSelectModel<
-              typeof delivery_pricing
-            > | null = null;
-
             if (activeDeliveryPricingSorted.length == 0) {
               set.status = 409;
               return { error: `No active delivery pricing` };
@@ -1425,126 +1387,19 @@ export const OrdersController = new Elysia({
 
             const actualLat = toLat;
             const actualLon = toLon;
-            for (const d of activeDeliveryPricingSorted) {
-              if (d.drive_type == "foot") {
-                try {
-                  const route = await routeOrEstimate(5001, currentTerminal, { latitude: actualLat, longitude: actualLon });
-                  const data = { routes: [route] };
-                  if (d.price_per_km == 0 && d.rules) {
-                    const rules = d.rules as DeliveryPricingRulesDto[];
-                    const maxDistance: any = max(rules, (i: any) => +i.to);
-                    const tempDistance = data.routes[0].distance + 100; // add 100 meters
-                    if (tempDistance / 1000 > maxDistance.to) {
-                      continue;
-                    } else {
-                      if (!minDeliveryPricing) {
-                        minDistance = tempDistance;
-                        minDuration = data.routes[0].duration;
-                        minDeliveryPricing = d;
-                      }
-                      if (tempDistance < minDistance) {
-                        minDistance = tempDistance;
-                        minDuration = data.routes[0].duration;
-                        minDeliveryPricing = d;
-                      }
-                    }
-                  }
-                } catch (e) {
-                  console.log("foot error", e);
-                }
-              } else {
-                try {
-                  const route = await routeOrEstimate(5000, currentTerminal, { latitude: actualLat, longitude: actualLon });
-                  const data = { routes: [route] };
-                  const tempDistance = data.routes[0].distance + 100; // add 100 meters
-                  if (!minDeliveryPricing) {
-                    minDistance = tempDistance;
-                    minDuration = data.routes[0].duration;
-                    minDeliveryPricing = d;
-                  }
-                  if (
-                    tempDistance < minDistance &&
-                    tempDistance > d.min_distance_km
-                  ) {
-                    minDistance = tempDistance;
-                    minDuration = data.routes[0].duration;
-                    minDeliveryPricing = d;
-                  }
-                } catch (e) {
-                  console.log("car error", e);
-                }
-              }
-            }
-
-            if (!minDeliveryPricing) {
-              // Раньше здесь падало на minDeliveryPricing.id, и общий catch отвечал «Forbidden».
-              set.status = 409;
-              return { error: `No delivery pricing fits this order (distance or drive type)` };
-            }
-
-            let price = 0;
-            let customerPrice = 0;
-            minDistance = minDistance / 1000;
-            let distance = minDistance;
-            const minDeliveryPricingRules = minDeliveryPricing?.rules as
-              | DeliveryPricingRulesDto[]
-              | undefined;
-            if (minDeliveryPricingRules) {
-              minDeliveryPricingRules.forEach((r: any) => {
-                const { from, to, price: rulePrice } = r;
-                if (distance >= 0) {
-                  distance -= +to - +from;
-                  price += +rulePrice;
-                }
-              });
-            }
-
-            if (distance > 0) {
-              let additional = 0;
-              const decimals = +(distance % 1).toFixed(3) * 1000;
-
-              if (decimals > 0 && decimals < 250) {
-                additional = 500;
-              } else if (decimals >= 250 && decimals < 500) {
-                additional = 1000;
-              } else if (decimals >= 500 && decimals < 1000) {
-                additional = 1500;
-              }
-              const pricePerKm =
-                Math.floor(distance) * minDeliveryPricing!.price_per_km;
-              price += pricePerKm + additional;
-            }
-
-            distance = minDistance;
-            const minDeliveryPricingCustomerRules =
-              minDeliveryPricing?.customer_rules as
-                | DeliveryPricingRulesDto[]
-                | undefined;
-            if (minDeliveryPricingCustomerRules) {
-              minDeliveryPricingCustomerRules.forEach((r: any) => {
-                const { from, to, price: rulePrice } = r;
-                if (distance >= 0) {
-                  distance -= +to - +from;
-                  customerPrice += +rulePrice;
-                }
-              });
-            }
-
-            if (distance > 0) {
-              let additional = 0;
-              const decimals = +(distance % 1).toFixed(3) * 1000;
-
-              if (decimals > 0 && decimals < 250) {
-                additional = 500;
-              } else if (decimals >= 250 && decimals < 500) {
-                additional = 1000;
-              } else if (decimals >= 500 && decimals < 1000) {
-                additional = 1500;
-              }
-              const pricePerKm =
-                Math.floor(distance) * minDeliveryPricing!.price_per_km;
-              customerPrice += pricePerKm + additional;
-            }
+            // The quote's own choice and price (`utils/delivery-price.ts`): the two used to disagree (les 2129566).
+            const picked = await pickDeliveryPricing(activeDeliveryPricingSorted, (port) =>
+              routeOrEstimate(port, currentTerminal, { latitude: actualLat, longitude: actualLon }),
+            );
+            const minDeliveryPricing = picked!.pricing;
+            const minDistance = picked!.distance / 1000;
+            const minDuration = picked!.duration;
+            const price = priceByRules(minDeliveryPricing.rules, minDeliveryPricing.price_per_km, minDistance);
+            // What the customer was told, when the order's system sends it: the courier app and the claims collect this.
+            const customerPrice = customerDeliveryPrice(
+              customer_delivery_price,
+              priceByRules(minDeliveryPricing.customer_rules, minDeliveryPricing.customer_price_per_km, minDistance),
+            );
 
             const orderStatuses = await cacheControl.getOrderStatuses();
 
@@ -1835,6 +1690,8 @@ export const OrdersController = new Elysia({
         entrance: t.Optional(t.Nullable(t.String())),
         flat: t.Optional(t.Nullable(t.String())),
         source_type: t.Optional(t.Nullable(t.String())),
+        // The delivery price the customer was told, in sums (orderly, 30.11.2026); without it Arryt calculates its own.
+        customer_delivery_price: t.Optional(t.Number({ minimum: 0 })),
         orderItems: t.Array(
           t.Object({
             productId: t.Number(),
