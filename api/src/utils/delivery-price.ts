@@ -24,27 +24,10 @@ export interface RouteLeg {
 /** OSRM's car profile and its foot profile (`routeOrEstimate`). */
 export type RoutePort = 5000 | 5001;
 
-/**
- * Which tariff an order goes by, and the distance it is priced on (metres, 100 m added to the route as always). ONE rule
- * for `calculate-customer-price`, the price the customer is told before the order, and `orders/external`, the price the
- * courier collects. They were two copies that disagreed: the create took the first car tariff without its
- * `min_distance_km` and refused when nothing fitted, while the quote kept `min_distance_km` and fell back to the first
- * tariff. A customer 934 m away by car was told 0 (the foot tariff, by the fallback) and the courier asked 10 000 (the car
- * tariff): les 2129566, 28.11.2026. The quote's rule is the one kept.
- *
- * `sorted` is the active tariffs, the branch's own first, as both routes sort them. A foot tariff counts only with no
- * per-km price and a band to cap it (as before); it fits when the foot route is within its last band. A car tariff fits
- * beyond its `min_distance_km`, which holds metres despite its name. The shortest fitting route wins. With nothing fitting,
- * the first tariff, priced on the distance the loop last set (the quote's fallback).
- *
- * `route` is asked at most once per profile.
- */
-export async function pickDeliveryPricing<T extends PricingForPick>(
-  sorted: readonly T[],
-  route: (port: RoutePort) => Promise<RouteLeg>,
-): Promise<{ pricing: T; distance: number; duration: number } | null> {
+/** `route` asked at most once per profile, for the two picks of one create and the tariffs of one pick. */
+export function routeOncePerProfile(route: (port: RoutePort) => Promise<RouteLeg>): (port: RoutePort) => Promise<RouteLeg> {
   const legs = new Map<RoutePort, Promise<RouteLeg>>();
-  const leg = (port: RoutePort) => {
+  return (port) => {
     let found = legs.get(port);
     if (!found) {
       found = route(port);
@@ -52,6 +35,32 @@ export async function pickDeliveryPricing<T extends PricingForPick>(
     }
     return found;
   };
+}
+
+/**
+ * Which tariff an order goes by, and the distance it is priced on (metres, 100 m added to the route as always), by one
+ * of the two rules Arryt has always had; they were two copies in two routes, and they disagree:
+ *
+ * - `"quote"` (`calculate-customer-price`, what the customer is told): a car tariff fits only beyond its
+ *   `min_distance_km` (metres despite the name), and with nothing fitting the first tariff is taken, priced on the
+ *   distance the loop last set;
+ * - `"create"` (`orders/external`, which tariff, courier type and pay the order gets): the first car tariff is taken
+ *   whatever its minimum, and with nothing fitting there is no tariff (the create refuses).
+ *
+ * A customer 934 m away by car was told 0 (the foot tariff, by the quote's fallback) and the courier asked 10 000 (the car
+ * tariff, by the create's rule): les 2129566, 28.11.2026. The customer's price is therefore always the quote's rule
+ * (`orders/external` takes it from the caller, or works it out by `"quote"`), and the courier's side keeps `"create"`:
+ * changing it would move such orders to foot couriers and change their pay.
+ *
+ * `sorted` is the active tariffs, the branch's own first, as both routes sort them. A foot tariff counts only with no
+ * per-km price and a band to cap it; it fits when the foot route is within its last band. The shortest fitting route wins.
+ */
+export async function pickDeliveryPricing<T extends PricingForPick>(
+  sorted: readonly T[],
+  route: (port: RoutePort) => Promise<RouteLeg>,
+  rule: "quote" | "create",
+): Promise<{ pricing: T; distance: number; duration: number } | null> {
+  const leg = routeOncePerProfile(route);
 
   let minDistance = 0;
   let minDuration = 0;
@@ -75,7 +84,7 @@ export async function pickDeliveryPricing<T extends PricingForPick>(
       if (!picked) {
         minDistance = withMargin;
         minDuration = duration;
-        if (withMargin > minMetres) picked = d;
+        if (rule === "create" || withMargin > minMetres) picked = d;
       }
       if (withMargin < minDistance && withMargin > minMetres) {
         minDistance = withMargin;
@@ -84,7 +93,7 @@ export async function pickDeliveryPricing<T extends PricingForPick>(
       }
     }
   }
-  if (!picked && sorted.length > 0) picked = sorted[0];
+  if (!picked && rule === "quote" && sorted.length > 0) picked = sorted[0];
   return picked ? { pricing: picked, distance: minDistance, duration: minDuration } : null;
 }
 
@@ -116,6 +125,9 @@ export function priceByRules(rules: unknown, perKm: number, distanceKm: number):
  * Yandex, Noor and Uzum claims collect this figure, so it must be the one the customer was quoted; Arryt's two
  * calculations could disagree, and a tariff can change between the quote and the order.
  */
-export function customerDeliveryPrice(sent: number | undefined | null, calculated: number): number {
-  return typeof sent === "number" && Number.isFinite(sent) && sent >= 0 ? sent : calculated;
+export async function customerDeliveryPrice(
+  sent: number | undefined | null,
+  calculate: () => Promise<number>,
+): Promise<number> {
+  return typeof sent === "number" && Number.isFinite(sent) && sent >= 0 ? sent : calculate();
 }

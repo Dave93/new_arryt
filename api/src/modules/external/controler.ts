@@ -772,7 +772,7 @@ export const externalControler = new Elysia({
 
         // The create's own choice and price (`utils/delivery-price.ts`): the two used to disagree (les 2129566).
         const point = { latitude: +toLat, longitude: +toLon };
-        const picked = await pickDeliveryPricing(activeDeliveryPricingSorted, (port) => routeOrEstimate(port, terminal, point));
+        const picked = await pickDeliveryPricing(activeDeliveryPricingSorted, (port) => routeOrEstimate(port, terminal, point), "quote");
         const distance = picked!.distance / 1000;
         return {
             price: priceByRules(picked!.pricing.customer_rules, picked!.pricing.customer_price_per_km, distance),

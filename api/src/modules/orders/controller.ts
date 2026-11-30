@@ -20,7 +20,7 @@ import { cancelUzumClaim } from "../../utils/uzum";
 import { cancelNoorDelivery, cancelUzumDelivery, cancelYandexClaim } from "./cancel-3pl";
 import { findLiveOrderByNumber } from "./live-order-first";
 import { NO_ADDRESS_TEXT } from "../../utils/order-address";
-import { customerDeliveryPrice, pickDeliveryPricing, priceByRules } from "../../utils/delivery-price";
+import { customerDeliveryPrice, pickDeliveryPricing, priceByRules, routeOncePerProfile } from "../../utils/delivery-price";
 import { routeOrEstimate } from "../../utils/route-or-estimate";
 import dayjs from "dayjs";
 import {
@@ -1387,19 +1387,27 @@ export const OrdersController = new Elysia({
 
             const actualLat = toLat;
             const actualLon = toLon;
-            // The quote's own choice and price (`utils/delivery-price.ts`): the two used to disagree (les 2129566).
-            const picked = await pickDeliveryPricing(activeDeliveryPricingSorted, (port) =>
+            const route = routeOncePerProfile((port) =>
               routeOrEstimate(port, currentTerminal, { latitude: actualLat, longitude: actualLon }),
             );
-            const minDeliveryPricing = picked!.pricing;
-            const minDistance = picked!.distance / 1000;
-            const minDuration = picked!.duration;
+            // The tariff, courier type and pay by the create's own rule, as always (`utils/delivery-price.ts`).
+            const picked = await pickDeliveryPricing(activeDeliveryPricingSorted, route, "create");
+            if (!picked) {
+              // Раньше здесь падало на minDeliveryPricing.id, и общий catch отвечал «Forbidden».
+              set.status = 409;
+              return { error: `No delivery pricing fits this order (distance or drive type)` };
+            }
+            const minDeliveryPricing = picked.pricing;
+            const minDistance = picked.distance / 1000;
+            const minDuration = picked.duration;
             const price = priceByRules(minDeliveryPricing.rules, minDeliveryPricing.price_per_km, minDistance);
-            // What the customer was told, when the order's system sends it: the courier app and the claims collect this.
-            const customerPrice = customerDeliveryPrice(
-              customer_delivery_price,
-              priceByRules(minDeliveryPricing.customer_rules, minDeliveryPricing.customer_price_per_km, minDistance),
-            );
+            // What the customer was told: the caller's figure when it sends one, else the quote's own rule, so the courier
+            // app and the claims collect what `calculate-customer-price` said (they disagreed: les 2129566).
+            const customerPrice = await customerDeliveryPrice(customer_delivery_price, async () => {
+              const quoted = await pickDeliveryPricing(activeDeliveryPricingSorted, route, "quote");
+              if (!quoted) return 0;
+              return priceByRules(quoted.pricing.customer_rules, quoted.pricing.customer_price_per_km, quoted.distance / 1000);
+            });
 
             const orderStatuses = await cacheControl.getOrderStatuses();
 
