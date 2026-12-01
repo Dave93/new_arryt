@@ -40,6 +40,10 @@ dayjs.extend(isoWeek);
 /// что SMS-провайдер принял, — см. /api/users/send-otp.
 const DAILY_OTP_LIMIT = 5;
 
+/// Код, отправленный на номер, которого ещё нет в users (см. send-otp).
+const pendingOtpKey = (otpId: string) =>
+  `${process.env.PROJECT_PREFIX}:otp:pending:${otpId}`;
+
 
 type RollCallCourier = {
   id: string;
@@ -624,21 +628,10 @@ export const UsersController = new Elysia({
       // независимо от того, дошла ли SMS.
       await redis.set(cooldownKey, "1", "EX", 60);
 
-      let userEntity = (await drizzle.select().from(users).where(eq(users.phone, phone)).limit(1))[0];
+      const userEntity = (await drizzle.select().from(users).where(eq(users.phone, phone)).limit(1))[0];
       // Статус здесь не раскрываем: эндпоинт без авторизации, и ответ
       // «заблокирован» позволял бы проверить любой номер. О блокировке курьер
       // узнаёт в verify-otp — только введя верный код со своего телефона.
-      if (!userEntity) {
-        [userEntity] = await drizzle
-          .insert(users)
-          .values({
-            phone,
-            is_super_user: false,
-            status: "active",
-            wallet_balance: 0,
-          })
-          .returning();
-      }
 
       //Generate OTP
       let otp = generate(6, {
@@ -650,14 +643,28 @@ export const UsersController = new Elysia({
       const now = new Date();
       const expiration_time = addMinutesToDate(now, 10);
 
-      const [otpEntity] = await drizzle
-        .insert(otpTable)
-        .values({
-          user_id: userEntity.id,
-          otp: otp,
-          expiry_date: expiration_time.toISOString(),
-        })
-        .returning();
+      let otpEntity: { id: string };
+      if (userEntity) {
+        [otpEntity] = await drizzle
+          .insert(otpTable)
+          .values({
+            user_id: userEntity.id,
+            otp: otp,
+            expiry_date: expiration_time.toISOString(),
+          })
+          .returning({ id: otpTable.id });
+      } else {
+        // Незнакомый номер: пользователя создаём только в verify-otp, когда
+        // владелец номера ввёл верный код. Иначе любой набранный номер
+        // оставлял в users пустую запись.
+        otpEntity = { id: crypto.randomUUID() };
+        await redis.set(
+          pendingOtpKey(otpEntity.id),
+          JSON.stringify({ phone, otp, expiry_date: expiration_time.toISOString() }),
+          "EX",
+          10 * 60
+        );
+      }
       //   const otpEntity = await this.prismaService.otp.create({
       //     data: {
       //       user_id: userEntity.id,
@@ -791,7 +798,54 @@ export const UsersController = new Elysia({
         };
       }
 
-      const otp_instance = (await drizzle.select().from(otpTable).where(eq(otpTable.id, obj.otp_id)).limit(1))[0];
+      let otp_instance = (await drizzle.select().from(otpTable).where(eq(otpTable.id, obj.otp_id)).limit(1))[0];
+
+      // Код для незнакомого номера живёт в Redis, пока его не подтвердят.
+      // Верный код — доказательство владения номером: только теперь заводим
+      // пользователя и переносим код в otp, дальше общий путь.
+      if (!otp_instance) {
+        const pendingKey = pendingOtpKey(obj.otp_id);
+        const pendingRaw = await redis.get(pendingKey);
+        if (pendingRaw) {
+          const pending = JSON.parse(pendingRaw) as {
+            phone: string;
+            otp: string;
+            expiry_date: string;
+          };
+          if (pending.phone === phone) {
+            if (otp !== pending.otp) {
+              set.status = 400;
+              return {
+                message: "OTP NOT Matched",
+              };
+            }
+            // del возвращает 1 только одному из параллельных запросов.
+            if ((await redis.del(pendingKey)) === 1) {
+              let newUser = (await drizzle.select().from(users).where(eq(users.phone, phone)).limit(1))[0];
+              if (!newUser) {
+                [newUser] = await drizzle
+                  .insert(users)
+                  .values({
+                    phone,
+                    is_super_user: false,
+                    status: "active",
+                    wallet_balance: 0,
+                  })
+                  .returning();
+              }
+              [otp_instance] = await drizzle
+                .insert(otpTable)
+                .values({
+                  id: obj.otp_id,
+                  user_id: newUser.id,
+                  otp: pending.otp,
+                  expiry_date: pending.expiry_date,
+                })
+                .returning();
+            }
+          }
+        }
+      }
 
       //Check if OTP is available in the DB
       if (otp_instance != null) {
