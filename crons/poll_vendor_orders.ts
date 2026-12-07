@@ -2,6 +2,7 @@ import { order_actions, orders, users } from "@api/drizzle/schema";
 import { DB } from "@api/src/lib/db";
 import { CacheControlService } from "@api/src/modules/cache/service";
 import { noorFetch } from "@api/src/utils/noor";
+import { shouldReturnToMissed } from "@api/src/utils/noor-webhook";
 import processNoorCallback from "@queue/processors/noor_callback";
 import processYandexCallback from "@queue/processors/yandex_callback";
 import dayjs from "dayjs";
@@ -13,6 +14,10 @@ const NOOR_COURIER_PHONE = "+998900000001";
 // Processors only look back this far (see `created_at >= now - 2 days` in the callbacks).
 const LOOKBACK_DAYS = 2;
 const NOOR_FETCH_TIMEOUT_MS = 8000;
+// A Noor cancel stage sends the order back to "Новый". Give an external cancel
+// (bitrix `cancel-order`) one poll cycle to land first: act only when the stage
+// is seen twice. The marker outlives one cycle with slack for a slow one.
+const NOOR_CANCEL_CONFIRM_TTL_SEC = 180;
 // Same phone as in queue/processors/yandex_callback.ts and check_and_send_yandex.ts.
 const YANDEX_COURIER_PHONE = "+998908251218";
 const YANDEX_FETCH_TIMEOUT_MS = 10000;
@@ -124,6 +129,16 @@ export async function pollNoorOrders(db: DB, redis: Redis, cacheControl: CacheCo
         const handledKey = `noor_poll_handled:${order.noor_id}`;
         if (await alreadyHandled(redis, handledKey, stage)) {
             continue;
+        }
+
+        // Our own cancel sets this flag; the processor handles it without a status
+        // change, so only a flag-less cancel stage needs confirming.
+        if (shouldReturnToMissed(stage) && !(await redis.exists(`noor_operator_cancel:${order.noor_id}`))) {
+            const firstSighting = await redis.set(`noor_poll_cancel_seen:${order.noor_id}`, "1", "EX", NOOR_CANCEL_CONFIRM_TTL_SEC, "NX");
+            if (firstSighting) {
+                console.log(`[NoorPoll] order_number=${order.order_number} noor_id=${order.noor_id}: stage ${stage} seen first time, waiting for next poll before returning to missed`);
+                continue;
+            }
         }
 
         try {
