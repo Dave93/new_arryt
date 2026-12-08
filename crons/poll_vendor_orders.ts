@@ -15,8 +15,8 @@ const NOOR_COURIER_PHONE = "+998900000001";
 const LOOKBACK_DAYS = 2;
 const NOOR_FETCH_TIMEOUT_MS = 8000;
 // A Noor cancel stage sends the order back to "Новый". Give an external cancel
-// (bitrix `cancel-order`) one poll cycle to land first: act only when the stage
-// is seen twice. The marker outlives one cycle with slack for a slow one.
+// (`cancel-order` from the order source) one poll cycle to land first: act only
+// when the stage is seen twice. The marker outlives one cycle with slack for a slow one.
 const NOOR_CANCEL_CONFIRM_TTL_SEC = 180;
 // Same phone as in queue/processors/yandex_callback.ts and check_and_send_yandex.ts.
 const YANDEX_COURIER_PHONE = "+998908251218";
@@ -44,6 +44,127 @@ async function markHandled(redis: Redis, key: string, status: string) {
     await redis.set(key, status, "EX", HANDLED_TTL_SECONDS);
 }
 
+type YandexSearch = { claims: any[] } | { error: "rate_limited" | "failed" };
+
+/**
+ * Every Yandex claim created for this order, found by the `external_order_id` of
+ * its destination point (= order_number). Claims of other orders that share the
+ * number are filtered out by the route point check, and by `created_from`.
+ */
+export async function searchYandexClaims(order: { order_number: string; created_at: string }): Promise<YandexSearch> {
+    try {
+        const res = await fetch("https://b2b.taxi.yandex.net/b2b/cargo/integration/v2/claims/search", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept-Language": "ru",
+                Authorization: `Bearer ${process.env.YANDEX_DELIVERY_TOKEN}`,
+            },
+            body: JSON.stringify({
+                limit: 50,
+                external_order_id: order.order_number,
+                created_from: dayjs(order.created_at).subtract(YANDEX_SEARCH_MARGIN_MINUTES, "minute").toISOString(),
+            }),
+            signal: AbortSignal.timeout(YANDEX_FETCH_TIMEOUT_MS),
+        });
+        if (res.status === 429) {
+            return { error: "rate_limited" };
+        }
+        if (!res.ok) {
+            console.error(`[YandexPoll] order_number=${order.order_number}: claims/search HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+            return { error: "failed" };
+        }
+        const json: any = await res.json();
+        return {
+            claims: (json.claims ?? []).filter((c: any) =>
+                c.route_points?.some((p: any) => p.external_order_id === order.order_number)),
+        };
+    } catch (e) {
+        console.error(`[YandexPoll] order_number=${order.order_number}: claims/search failed`, e);
+        return { error: "failed" };
+    }
+}
+
+/** The newest claim that can still be fulfilled, other than `exceptId`. */
+export function newestLiveClaim(claims: any[], exceptId?: string | null) {
+    return claims
+        .filter((c) => c.id !== exceptId && !YANDEX_DEAD_STATUSES.has(c.status))
+        .sort((a, b) => (b.created_ts ?? "").localeCompare(a.created_ts ?? ""))[0];
+}
+
+/** order_number is unique per organization only: never take a claim another order already holds. */
+async function claimHeldByOtherOrder(db: DB, claimId: string, orderId: string) {
+    return db.query.orders.findFirst({
+        where: and(eq(orders.yandex_id, claimId), ne(orders.id, orderId)),
+        columns: { id: true },
+    });
+}
+
+/**
+ * Noor cancelled the order outside Arryt, but operators may have a live Yandex
+ * claim for the same order (a cabinet duplicate that the order was never bound
+ * to). Returning the order to "Новый" would then dispatch a second courier, so
+ * move the order to that claim instead.
+ *
+ * "switched": order now belongs to the Yandex claim. "retry": Yandex could not be
+ * asked, so do not return the order to missed yet. "none": no live claim.
+ */
+async function switchToLiveYandexClaim(
+    db: DB, redis: Redis, cacheControl: CacheControlService,
+    order: { id: string; order_number: string; noor_id: string | null; terminal_id: string; created_at: string },
+    stage: string, noorCourierId: string, yandexCourierId: string,
+): Promise<"switched" | "retry" | "none"> {
+    const found = await searchYandexClaims(order);
+    if ("error" in found) {
+        console.error(`[NoorPoll] order_number=${order.order_number}: Yandex lookup ${found.error}, not returning to missed yet`);
+        return "retry";
+    }
+    const claim = newestLiveClaim(found.claims);
+    if (!claim) {
+        return "none";
+    }
+    const heldByOther = await claimHeldByOtherOrder(db, claim.id, order.id);
+    if (heldByOther) {
+        console.error(`[NoorPoll] order_number=${order.order_number}: Yandex claim ${claim.id} already belongs to order ${heldByOther.id}, ignoring it`);
+        return "none";
+    }
+
+    const moved = await db.update(orders).set({
+        yandex_id: claim.id,
+        courier_id: yandexCourierId,
+        noor_id: null,
+    }).where(and(
+        eq(orders.id, order.id),
+        eq(orders.noor_id, order.noor_id!),
+        eq(orders.courier_id, noorCourierId),
+        gte(orders.created_at, dayjs().subtract(LOOKBACK_DAYS, "day").toISOString()),
+    )).returning({ id: orders.id });
+    if (!moved.length) {
+        return "retry";
+    }
+
+    console.log(`[NoorPoll] order_number=${order.order_number}: Noor ${order.noor_id} cancelled (stage ${stage}), order moved to live Yandex claim ${claim.id} (${claim.status})`);
+    await db.insert(order_actions).values({
+        terminal_id: order.terminal_id,
+        order_id: order.id,
+        order_created_at: order.created_at,
+        action: "SET_YANDEX_CLAIM",
+        action_text: `Noor Доставка отменена (стадия ${stage}). Заказ привязан к активной заявке Яндекса ${claim.id}`,
+        duration: 0,
+    });
+    await redis.del(`noor_poll_cancel_seen:${order.noor_id}`);
+
+    try {
+        const result: any = await processYandexCallback(redis, db, cacheControl, { claim_id: claim.id, status: claim.status });
+        if (result?.success !== false) {
+            await markHandled(redis, `yandex_poll_handled:${claim.id}`, claim.status);
+        }
+    } catch (e) {
+        console.error(`[NoorPoll] processYandexCallback failed for order_number=${order.order_number}`, e);
+    }
+    return "switched";
+}
+
 /**
  * Noor webhooks do not always reach us, so pull the status of every active Noor
  * order and run it through the same processor the webhook uses. The
@@ -60,6 +181,11 @@ export async function pollNoorOrders(db: DB, redis: Redis, cacheControl: CacheCo
         return;
     }
 
+    const yandexCourier = await db.query.users.findFirst({
+        where: eq(users.phone, YANDEX_COURIER_PHONE),
+        columns: { id: true },
+    });
+
     const orderStatuses = await cacheControl.getOrderStatuses();
     const closedStatusIds = orderStatuses.filter((s) => s.finish || s.cancel).map((s) => s.id);
 
@@ -69,6 +195,8 @@ export async function pollNoorOrders(db: DB, redis: Redis, cacheControl: CacheCo
         noor_id: orders.noor_id,
         order_status_id: orders.order_status_id,
         organization_id: orders.organization_id,
+        terminal_id: orders.terminal_id,
+        created_at: orders.created_at,
     })
         .from(orders)
         .where(and(
@@ -139,6 +267,18 @@ export async function pollNoorOrders(db: DB, redis: Redis, cacheControl: CacheCo
                 console.log(`[NoorPoll] order_number=${order.order_number} noor_id=${order.noor_id}: stage ${stage} seen first time, waiting for next poll before returning to missed`);
                 continue;
             }
+            if (yandexCourier) {
+                let outcome: "switched" | "retry" | "none";
+                try {
+                    outcome = await switchToLiveYandexClaim(db, redis, cacheControl, order, stage, noorCourier.id, yandexCourier.id);
+                } catch (e) {
+                    console.error(`[NoorPoll] switch to Yandex claim failed for order_number=${order.order_number}`, e);
+                    outcome = "retry";
+                }
+                if (outcome !== "none") {
+                    continue;
+                }
+            }
         }
 
         try {
@@ -194,37 +334,15 @@ export async function pollYandexOrders(db: DB, redis: Redis, cacheControl: Cache
     console.log(`[YandexPoll] polling ${activeOrders.length} active order(s)`);
 
     for (const order of activeOrders) {
-        let claims: any[];
-        try {
-            const res = await fetch("https://b2b.taxi.yandex.net/b2b/cargo/integration/v2/claims/search", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Accept-Language": "ru",
-                    Authorization: `Bearer ${process.env.YANDEX_DELIVERY_TOKEN}`,
-                },
-                body: JSON.stringify({
-                    limit: 50,
-                    external_order_id: order.order_number,
-                    created_from: dayjs(order.created_at).subtract(YANDEX_SEARCH_MARGIN_MINUTES, "minute").toISOString(),
-                }),
-                signal: AbortSignal.timeout(YANDEX_FETCH_TIMEOUT_MS),
-            });
-            if (res.status === 429) {
+        const found = await searchYandexClaims(order);
+        if ("error" in found) {
+            if (found.error === "rate_limited") {
                 console.error("[YandexPoll] ABORT cycle: claims/search rate limited (429)");
                 return;
             }
-            if (!res.ok) {
-                console.error(`[YandexPoll] order_number=${order.order_number}: claims/search HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
-                continue;
-            }
-            const json: any = await res.json();
-            claims = (json.claims ?? []).filter((c: any) =>
-                c.route_points?.some((p: any) => p.external_order_id === order.order_number));
-        } catch (e) {
-            console.error(`[YandexPoll] order_number=${order.order_number}: claims/search failed`, e);
             continue;
         }
+        const claims = found.claims;
 
         const bound = claims.find((c) => c.id === order.yandex_id);
         let current = bound;
@@ -233,21 +351,13 @@ export async function pollYandexOrders(db: DB, redis: Redis, cacheControl: Cache
         if (!bound) {
             console.log(`[YandexPoll] order_number=${order.order_number}: bound claim ${order.yandex_id} is not in the search result, no re-bind`);
         } else if (YANDEX_DEAD_STATUSES.has(bound.status)) {
-            const replacement = claims
-                .filter((c) => c.id !== order.yandex_id && !YANDEX_DEAD_STATUSES.has(c.status))
-                .sort((a, b) => (b.created_ts ?? "").localeCompare(a.created_ts ?? ""))[0];
+            const replacement = newestLiveClaim(claims, order.yandex_id);
 
             // Our own operator cancel (admin) also kills the bound claim; the
             // callback handles that flag, so do not re-bind in that case.
             const ownCancel = await redis.get(`yandex_operator_cancel:${order.yandex_id}`);
 
-            // order_number is unique per organization only: never take a claim another order already holds.
-            const heldByOther = replacement
-                ? await db.query.orders.findFirst({
-                    where: and(eq(orders.yandex_id, replacement.id), ne(orders.id, order.id)),
-                    columns: { id: true },
-                })
-                : undefined;
+            const heldByOther = replacement ? await claimHeldByOtherOrder(db, replacement.id, order.id) : undefined;
             if (heldByOther) {
                 console.error(`[YandexPoll] order_number=${order.order_number}: claim ${replacement.id} already belongs to order ${heldByOther.id}, no re-bind`);
             }
