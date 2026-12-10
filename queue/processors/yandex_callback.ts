@@ -6,35 +6,6 @@ import { and, desc, eq, gte } from "drizzle-orm";
 import Redis from "ioredis";
 import { yandexCancelAction } from "@api/src/utils/yandex-callback";
 
-async function sendYandexCourierToTelegram(orderNumber: string | number, courierName: string, phone: string, ext: string) {
-    const chatIds = process.env.YANDEX_COURIER_GROUPS?.split(',').filter(Boolean) ?? [];
-    if (!chatIds.length) {
-        console.log('[YC] SKIP telegram: YANDEX_COURIER_GROUPS is empty');
-        return;
-    }
-    // Тот же способ авторизации бота, что в crons/balance_report_send.ts
-    const base64data = Buffer.from(`${process.env.BOT_API_TOKEN}`).toString('base64');
-    const randomString = Math.random().toString(36).substring(2, 8);
-    const hex = Buffer.from(`${randomString}${base64data}`).toString('hex');
-
-    const text = `🚕 Курьер Яндекса по заказу №${orderNumber}\n${courierName ? `Имя: ${courierName}\n` : ''}Телефон: ${phone}\nДобавочный: ${ext}`;
-    for (const chatId of chatIds) {
-        const response = await fetch('https://order-tg.choparpizza.uz/message', {
-            method: 'POST',
-            headers: {
-                'Accept-Language': 'ru',
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${hex}`,
-            },
-            body: JSON.stringify({ chat_id: +chatId, text }),
-        });
-        if (!response.ok) {
-            // Бросаем, чтобы ключ дедупа не ставился и следующий callback повторил отправку
-            throw new Error(`telegram send failed for chat ${chatId}: HTTP ${response.status}`);
-        }
-    }
-}
-
 export default async function processYandexCallback(redis: Redis, db: DB, cacheControl: CacheControlService, data: any) {
 
     console.log('[YC] === START processYandexCallback ===');
@@ -250,16 +221,15 @@ export default async function processYandexCallback(redis: Redis, db: DB, cacheC
                         //     },
                         // ]);
 
+                        // Яндекс отдаёт один городской номер на всех курьеров и добавочный (ext): по номеру без ext курьера не набрать.
                         const ext: string = voiceForwardResponse.ext ? String(voiceForwardResponse.ext) : '';
                         if (ext) {
-                            // Добавочный номер: пишем в историю заказа и шлём в Telegram один раз на (заказ, номер, добавочный).
-                            // Ошибки здесь не должны ломать отправку вебхука и обновление статуса.
+                            // Добавочный пишем в историю заказа один раз на (заказ, номер, добавочный). Ошибка здесь не должна
+                            // ломать отправку вебхука и обновление статуса.
                             try {
                                 const extKey = `courier_ext_sent:${order.id}_${voiceForwardResponse.phone}_${ext}`;
                                 if (await redis.get(extKey) != 'true') {
                                     const courierName = yandexResponse?.performer_info?.courier_name ?? '';
-                                    // Telegram первым: при сбое он бросает, и ни запись, ни ключ дедупа не появятся — повтор безопасен.
-                                    await sendYandexCourierToTelegram(order.order_number, courierName, voiceForwardResponse.phone, ext);
                                     await db.insert(order_actions).values({
                                         terminal_id: order.terminal_id,
                                         order_id: order.id,
@@ -271,7 +241,7 @@ export default async function processYandexCallback(redis: Redis, db: DB, cacheC
                                     await redis.set(extKey, 'true', 'EX', 60 * 60 * 60);
                                 }
                             } catch (e) {
-                                console.log('[YC] ERROR: ext record/telegram failed', e);
+                                console.log('[YC] ERROR: ext record failed', e);
                             }
                         }
 
@@ -281,8 +251,10 @@ export default async function processYandexCallback(redis: Redis, db: DB, cacheC
                             console.log(`[YC] SKIP webhook: org has no webhook URL`);
                         }
                         if (webhookUrl) {
-                            const orderIsSent = await redis.get(`courier_info_sent:${order.id}_${voiceForwardResponse.phone}`) == 'true';
-                            console.log(`[YC] orderIsSent=${orderIsSent} (key: courier_info_sent:${order.id}_${voiceForwardResponse.phone})`);
+                            // Ключ без ext для ответа без добавочного остаётся прежним, чтобы не слать вебхук повторно по уже обработанным заказам.
+                            const sentKey = `courier_info_sent:${order.id}_${voiceForwardResponse.phone}${ext ? `_${ext}` : ''}`;
+                            const orderIsSent = await redis.get(sentKey) == 'true';
+                            console.log(`[YC] orderIsSent=${orderIsSent} (key: ${sentKey})`);
                             if (!orderIsSent) {
                                 const apiToken = await db.query.api_tokens.findFirst({
                                     where: eq(api_tokens.organization_id, org.id),
@@ -295,6 +267,7 @@ export default async function processYandexCallback(redis: Redis, db: DB, cacheC
                                         action: 'SET_YANDEX_COURIER',
                                         courier_name: yandexResponse?.performer_info?.courier_name ?? '',
                                         phone: voiceForwardResponse.phone,
+                                        ...(ext ? { ext } : {}),
                                     },
                                     order: {
                                         id: order.order_number,
@@ -314,7 +287,7 @@ export default async function processYandexCallback(redis: Redis, db: DB, cacheC
                                 });
                                 const webhookResponse = await webhookFetch.text();
                                 console.log('webhookResponse', webhookResponse);
-                                await redis.set(`courier_info_sent:${order.id}_${voiceForwardResponse.phone}`, 'true', 'EX', 60 * 60 * 60);
+                                await redis.set(sentKey, 'true', 'EX', 60 * 60 * 60);
                             }
 
                         }
